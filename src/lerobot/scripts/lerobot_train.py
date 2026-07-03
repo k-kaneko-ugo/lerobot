@@ -345,6 +345,18 @@ def train(cfg: TrainPipelineConfig, accelerator: "Accelerator | None" = None):
                 "action_names": getattr(active_cfg, "action_feature_names", None),
             }
             postprocessor_overrides["absolute_actions_processor"] = {"enabled": True}
+        if getattr(active_cfg, "predict_subtask", False) or getattr(
+            active_cfg, "hierarchical_inference", False
+        ):
+            # pi0.5 subtask prediction: pretrained processor configs predate these options, so
+            # enable the subtask prompt template and EOS-appending subtask tokenization explicitly.
+            preprocessor_overrides["pi05_prepare_state_tokenizer_processor_step"] = {
+                "use_subtask_prompt": True
+            }
+            preprocessor_overrides["tokenizer_processor"] = {
+                "subtask_max_length": getattr(active_cfg, "max_subtask_tokens", None),
+                "subtask_add_eos": True,
+            }
         processor_kwargs["preprocessor_overrides"] = preprocessor_overrides
         processor_kwargs["postprocessor_overrides"] = postprocessor_overrides
 

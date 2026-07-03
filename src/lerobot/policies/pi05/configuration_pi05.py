@@ -14,6 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 from dataclasses import dataclass, field
 
 from lerobot.configs import FeatureType, NormalizationMode, PolicyFeature, PreTrainedConfig
@@ -87,6 +88,16 @@ class PI05Config(PreTrainedConfig):
     freeze_vision_encoder: bool = False  # Freeze only the vision encoder
     train_expert_only: bool = False  # Freeze entire VLM, train only action expert and projections
 
+    # Subtask prediction (pi0.5 paper: high-level subtask text decoding + discrete token loss).
+    # All default OFF for backward compatibility with existing checkpoints.
+    predict_subtask: bool = False  # Training: add subtask token cross-entropy loss
+    hierarchical_inference: bool = False  # Inference: decode subtask text, then condition actions on it
+    subtask_loss_weight: float = 1.0  # loss = mse_mean + subtask_loss_weight * subtask_ce
+    knowledge_insulation: bool = True  # Stop action-expert gradients from flowing into the VLM backbone
+    max_subtask_tokens: int = 48  # Max subtask target/decode length
+    subtask_temperature: float = 0.0  # 0.0 = greedy decoding, >0 = sampling
+    subtask_use_kv_cache: bool = True  # Use KV-cache autoregressive decode
+
     # Optimizer settings: see openpi `AdamW`
     optimizer_lr: float = 2.5e-5  # see openpi `CosineDecaySchedule: peak_lr`
     optimizer_betas: tuple[float, float] = (0.9, 0.95)
@@ -120,6 +131,25 @@ class PI05Config(PreTrainedConfig):
 
         if self.dtype not in ["bfloat16", "float32"]:
             raise ValueError(f"Invalid dtype: {self.dtype}")
+
+        if not (1 <= self.max_subtask_tokens <= self.tokenizer_max_length):
+            raise ValueError(
+                f"max_subtask_tokens ({self.max_subtask_tokens}) must be in "
+                f"[1, tokenizer_max_length ({self.tokenizer_max_length})]"
+            )
+
+        if self.hierarchical_inference and not self.predict_subtask:
+            logging.warning(
+                "hierarchical_inference=True with predict_subtask=False: the subtask head was likely "
+                "never trained; decoded subtasks may be meaningless unless loading a subtask-trained "
+                "checkpoint."
+            )
+
+        if self.predict_subtask and self.train_expert_only:
+            logging.warning(
+                "predict_subtask=True with train_expert_only=True: the VLM is frozen, so the subtask "
+                "cross-entropy loss will only update the VLM through PEFT/LoRA adapters (if any)."
+            )
 
     def validate_features(self) -> None:
         """Validate and set up input/output features."""

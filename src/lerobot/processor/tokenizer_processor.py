@@ -81,9 +81,15 @@ class TokenizerProcessorStep(ObservationProcessorStep):
     padding_side: str = "right"
     padding: str = "max_length"
     truncation: bool = True
+    # Subtask-specific tokenization (used by pi0.5 subtask prediction). When `subtask_add_eos` is
+    # True, the subtask is tokenized with an EOS appended (so the model can learn when to stop
+    # decoding). `subtask_max_length` defaults to `max_length` when None.
+    subtask_max_length: int | None = None
+    subtask_add_eos: bool = False
 
     # Internal tokenizer instance (not part of the config)
     input_tokenizer: Any = field(default=None, init=False, repr=False)
+    _subtask_tokenizer: Any = field(default=None, init=False, repr=False)
 
     def __post_init__(self):
         """
@@ -114,6 +120,16 @@ class TokenizerProcessorStep(ObservationProcessorStep):
                 "Either 'tokenizer' or 'tokenizer_name' must be provided. "
                 "Pass a tokenizer object directly or a tokenizer name to auto-load."
             )
+
+        if self.subtask_add_eos:
+            if self.tokenizer_name is None:
+                raise ValueError(
+                    "subtask_add_eos=True requires 'tokenizer_name' so a subtask tokenizer with EOS "
+                    "appending can be instantiated."
+                )
+            self._subtask_tokenizer = AutoTokenizer.from_pretrained(self.tokenizer_name, add_eos_token=True)
+        else:
+            self._subtask_tokenizer = self.input_tokenizer
 
     def get_task(self, transition: EnvTransition) -> list[str] | None:
         """
@@ -207,7 +223,7 @@ class TokenizerProcessorStep(ObservationProcessorStep):
         # Tokenize subtask if available
         subtask = self.get_subtask(self.transition)
         if subtask is not None:
-            tokenized_subtask = self._tokenize_text(subtask)
+            tokenized_subtask = self._tokenize_subtask(subtask)
 
             # Move new tokenized tensors to the detected device
             if target_device is not None:
@@ -269,6 +285,25 @@ class TokenizerProcessorStep(ObservationProcessorStep):
             return_tensors="pt",
         )
 
+    def _tokenize_subtask(self, text: str | list[str]) -> dict[str, torch.Tensor]:
+        """
+        Tokenizes subtask text, optionally with EOS appended and a dedicated max length.
+
+        Args:
+            text: A string or list of strings to tokenize.
+
+        Returns:
+            A dictionary containing tokenized 'input_ids' and 'attention_mask' as PyTorch tensors.
+        """
+        return self._subtask_tokenizer(
+            text,
+            max_length=self.subtask_max_length if self.subtask_max_length is not None else self.max_length,
+            truncation=self.truncation,
+            padding=self.padding,
+            padding_side=self.padding_side,
+            return_tensors="pt",
+        )
+
     def get_config(self) -> dict[str, Any]:
         """
         Returns the serializable configuration of the processor.
@@ -286,6 +321,13 @@ class TokenizerProcessorStep(ObservationProcessorStep):
             "padding": self.padding,
             "truncation": self.truncation,
         }
+
+        # Only save subtask settings when they deviate from the defaults, to keep configs stable
+        # for policies that do not use subtask tokenization.
+        if self.subtask_max_length is not None:
+            config["subtask_max_length"] = self.subtask_max_length
+        if self.subtask_add_eos:
+            config["subtask_add_eos"] = self.subtask_add_eos
 
         # Only save tokenizer_name if it was used to create the tokenizer
         if self.tokenizer_name is not None and self.tokenizer is None:

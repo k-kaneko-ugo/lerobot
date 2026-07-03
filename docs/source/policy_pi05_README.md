@@ -17,6 +17,83 @@ It is designed as a **Vision-Language-Action model with open-world generalizatio
 
 ---
 
+## Subtask Prediction (Hierarchical Inference)
+
+The π₀.₅ paper trains the model to first predict a natural-language **subtask** (e.g. "pick up
+the screw") from a high-level command (e.g. "assemble the part"), and then predict actions
+conditioned on that subtask: π(a|o,ℓ̂)·π(ℓ̂|o,ℓ). This port implements both the training
+objective and the two-stage inference (they are OFF by default and fully backward compatible).
+
+### Training
+
+Enable the discrete subtask cross-entropy loss (added to the flow-matching loss):
+
+```bash
+lerobot-train \
+  --policy.type=pi05 \
+  --policy.pretrained_path=lerobot/pi05_base \
+  --policy.predict_subtask=true \
+  --dataset.repo_id=your_org/your_dataset
+```
+
+Requirements:
+
+- The dataset must provide a per-frame `subtask` string (it reaches the policy through
+  `complementary_data["subtask"]`; see the annotation pipeline under
+  `lerobot.annotations.steerable_pipeline` to generate subtask labels).
+- The prompt becomes `Task: {task}, State: {state};\nSubtask: ` and the subtask target is
+  appended as a causal segment `[BOS, subtask..., EOS]`. The subtask token loss is next-token
+  cross-entropy on that segment; actions are conditioned on the ground-truth subtask
+  (teacher forcing).
+
+**Knowledge insulation** (`--policy.knowledge_insulation=true`, default) stops the
+flow-matching gradients from reaching the VLM backbone: the VLM is trained only by the subtask
+token loss, while the action expert attends to a detached prefix KV cache (π₀.₅ / KI paper).
+
+### Inference
+
+```bash
+--policy.hierarchical_inference=true
+```
+
+At each chunk prediction, the model first autoregressively decodes the subtask text (greedy by
+default, `--policy.subtask_temperature` for sampling; stops at EOS or
+`--policy.max_subtask_tokens`), then samples the action chunk conditioned on it. The decoded
+text is available at `policy.last_decoded_subtask` for logging.
+
+### LoRA fine-tuning with subtask prediction
+
+Since the subtask loss trains the VLM itself, the default PEFT targets are extended to the
+PaliGemma language-model attention + MLP projections when subtask mode is on. Following the
+OpenPI LoRA recipe (VLM rank 16, action expert rank 32):
+
+```bash
+lerobot-train \
+  --policy.type=pi05 \
+  --policy.pretrained_path=lerobot/pi05_base \
+  --policy.predict_subtask=true \
+  --peft.method_type=LORA \
+  --peft.r=32 \
+  --dataset.repo_id=your_org/your_dataset
+```
+
+Note: pass `--peft.r=32` explicitly (the CLI default of 16 would otherwise lower the expert
+rank; the VLM modules stay at rank 16 via the built-in `rank_pattern`).
+
+### Configuration
+
+| Parameter                | Type    | Default | Description                                             |
+| ------------------------ | ------- | ------- | ------------------------------------------------------- |
+| `predict_subtask`        | `bool`  | `False` | Add the subtask token cross-entropy loss during training |
+| `hierarchical_inference` | `bool`  | `False` | Two-stage inference: decode subtask, then actions        |
+| `subtask_loss_weight`    | `float` | `1.0`   | `loss = mse + subtask_loss_weight * ce`                  |
+| `knowledge_insulation`   | `bool`  | `True`  | Block action-expert gradients into the VLM backbone      |
+| `max_subtask_tokens`     | `int`   | `48`    | Max subtask segment length (BOS/EOS included)            |
+| `subtask_temperature`    | `float` | `0.0`   | 0.0 = greedy decoding                                    |
+| `subtask_use_kv_cache`   | `bool`  | `True`  | KV-cache vs naive autoregressive decoding                |
+
+---
+
 ## Relative Actions
 
 π₀.₅ supports training with **relative actions**, where the model learns relative offsets

@@ -53,10 +53,18 @@ from .configuration_pi05 import PI05Config
 class Pi05PrepareStateTokenizerProcessorStep(ProcessorStep):
     """
     Processor step to prepare the state and tokenize the language input.
+
+    When `use_subtask_prompt` is enabled and a `subtask` is present in the complementary data
+    (or during hierarchical inference, where the subtask is decoded by the model), the prompt
+    ends with a "Subtask: " marker instead of "Action: ". The subtask itself is tokenized
+    separately (see `TokenizerProcessorStep`) and appended to the prefix by the model as a
+    causal segment `[BOS, subtask..., EOS]` (pi0.5 paper subtask prediction).
     """
 
     max_state_dim: int = 32
     task_key: str = "task"
+    subtask_key: str = "subtask"
+    use_subtask_prompt: bool = False
 
     def __call__(self, transition: EnvTransition) -> EnvTransition:
         transition = transition.copy()
@@ -76,16 +84,31 @@ class Pi05PrepareStateTokenizerProcessorStep(ProcessorStep):
         state_np = state.cpu().numpy()
         discretized_states = np.digitize(state_np, bins=np.linspace(-1, 1, 256 + 1)[:-1]) - 1
 
+        subtasks = transition.get(TransitionKey.COMPLEMENTARY_DATA, {}).get(self.subtask_key)
+        # The "Subtask: " prompt is used when subtask mode is on and either subtask labels are
+        # available (training) or the model will decode the subtask itself (hierarchical inference,
+        # where no ground-truth subtask is present).
+        use_subtask_template = self.use_subtask_prompt
+
         full_prompts = []
         for i, task in enumerate(tasks):
             cleaned_text = task.strip().replace("_", " ").replace("\n", " ")
             state_str = " ".join(map(str, discretized_states[i]))
-            full_prompt = f"Task: {cleaned_text}, State: {state_str};\nAction: "
+            if use_subtask_template:
+                full_prompt = f"Task: {cleaned_text}, State: {state_str};\nSubtask: "
+            else:
+                full_prompt = f"Task: {cleaned_text}, State: {state_str};\nAction: "
             full_prompts.append(full_prompt)
 
         transition[TransitionKey.COMPLEMENTARY_DATA][self.task_key] = full_prompts
-        # Normalize state to [-1, 1] range if needed (assuming it's already normalized by normalizer processor step!!)
-        # Discretize into 256 bins (see openpi `PaligemmaTokenizer.tokenize()`)
+
+        # Clean the subtask strings the same way as the task, so tokenization is consistent.
+        if subtasks is not None and use_subtask_template:
+            if isinstance(subtasks, str):
+                subtasks = [subtasks]
+            cleaned_subtasks = [s.strip().replace("_", " ").replace("\n", " ") for s in subtasks]
+            transition[TransitionKey.COMPLEMENTARY_DATA][self.subtask_key] = cleaned_subtasks
+
         return transition
 
     def transform_features(
@@ -147,12 +170,17 @@ def make_pi05_pre_post_processors(
             norm_map=config.normalization_mapping,
             stats=dataset_stats,
         ),
-        Pi05PrepareStateTokenizerProcessorStep(max_state_dim=config.max_state_dim),
+        Pi05PrepareStateTokenizerProcessorStep(
+            max_state_dim=config.max_state_dim,
+            use_subtask_prompt=config.predict_subtask or config.hierarchical_inference,
+        ),
         TokenizerProcessorStep(
             tokenizer_name="google/paligemma-3b-pt-224",
             max_length=config.tokenizer_max_length,
             padding_side="right",
             padding="max_length",
+            subtask_max_length=config.max_subtask_tokens,
+            subtask_add_eos=config.predict_subtask or config.hierarchical_inference,
         ),
         DeviceProcessorStep(device=config.device),
     ]
